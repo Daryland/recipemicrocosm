@@ -257,19 +257,44 @@ export function findRecipeNode(node: unknown): Record<string, unknown> | undefin
   return undefined;
 }
 
-export async function scrapeRecipeFromUrl(url: string): Promise<ScrapedRecipe> {
-  const res = await fetch(url, {
-    headers: {
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-      "Accept-Language": "en-US,en;q=0.9",
-    },
-  });
-  if (!res.ok) {
-    throw new Error(`Failed to fetch page (${res.status})`);
+const BASE_HEADERS = {
+  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9",
+};
+
+/**
+ * Header sets tried in order. A browser User-Agent works for most sites, but
+ * bot shields (Cloudflare, Akamai) compare it against the connection's TLS
+ * fingerprint: a "Chrome" UA from Node's fetch looks spoofed and gets a 403
+ * challenge page, while an honest UA — or none — is let through.
+ */
+const HEADER_PROFILES: Record<string, string>[] = [
+  { ...BASE_HEADERS, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36" },
+  { ...BASE_HEADERS, "User-Agent": "Mozilla/5.0 (compatible; RecipeMicroCosm/1.0; recipe importer)" },
+  { ...BASE_HEADERS },
+];
+
+/** Statuses that mean "blocked as a bot", worth retrying with different headers. */
+const BLOCKED_STATUSES = new Set([401, 403, 406, 429, 503]);
+
+async function fetchRecipePage(url: string): Promise<string> {
+  let lastStatus = 0;
+  for (const headers of HEADER_PROFILES) {
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(20_000) });
+    if (res.ok) return res.text();
+    lastStatus = res.status;
+    if (!BLOCKED_STATUSES.has(res.status)) break;
   }
-  const html = await res.text();
+  if (BLOCKED_STATUSES.has(lastStatus)) {
+    throw new Error(
+      `That site blocked the import (${lastStatus}). It uses bot protection that refuses automated requests — try a different site for this recipe.`
+    );
+  }
+  throw new Error(`Failed to fetch page (${lastStatus})`);
+}
+
+export async function scrapeRecipeFromUrl(url: string): Promise<ScrapedRecipe> {
+  const html = await fetchRecipePage(url);
   const $ = cheerio.load(html);
 
   let recipeNode: Record<string, unknown> | undefined;
